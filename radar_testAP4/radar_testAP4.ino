@@ -112,6 +112,7 @@ struct NightStats {
   uint32_t lightSleepDurationSec = 0;
   uint8_t  lightSleepPercentage  = 0;
   uint8_t  deepSleepPercentage   = 0;
+  uint8_t  wakePercentage        = 0;
   uint8_t  sleepScore            = 0;
   float    avgRespiration        = 0;
   float    avgHeartRate          = 0;
@@ -142,6 +143,7 @@ SessionState sessionState = OUT_OF_BED;
 unsigned long sessionStartMs = 0;
 unsigned long graceStartMs   = 0;
 String currentSessionStartTimeStr = "--:--:--";
+String graceStartTimeStr          = "--:--:--"; // Uhrzeit, zu der das Bett verlassen wurde (= echtes Sessionende)
 
 // Manuelle Übersteuerung (Abschnitt 4): true, solange die automatische
 // inBed-gesteuerte State-Machine pausiert ist und Start/Stop nur noch über
@@ -150,7 +152,7 @@ bool manualControlActive = false;
 bool timeSynced = false;
 
 String logBuffer[LOG_BUFFER_SIZE];
-uint8_t logIndex = 0;
+uint16_t logIndex = 0;   // uint16_t: uint8_t lief bei 255 ueber (Ringpuffer hat 500 Eintraege)
 bool logFull = false;
 
 bool apMode = false;
@@ -163,6 +165,8 @@ const uint32_t SENSOR_INIT_RETRY_MS = 5000; // alle 5s erneut versuchen, falls S
 // --- Diagnose fuer naechtliche Reboots ---
 unsigned long lastHeapLog = 0;
 const uint32_t HEAP_LOG_INTERVAL_MS = 5UL * 60UL * 1000UL; // alle 5 Min. Heap-Status loggen
+unsigned long lastStatsLog = 0;
+const uint32_t STATS_LOG_INTERVAL_MS = 30UL * 60UL * 1000UL; // alle 30 Min. Roh-Statistik loggen
 
 // ==================== HILFSFUNKTIONEN ====================
 
@@ -207,6 +211,19 @@ void logMsg(const String& msg) {
   if (mqttClient.connected()) {
     mqttClient.publish(MQTT_LOG_TOPIC, line.c_str());
   }
+}
+
+// Diagnose: Rohwerte von getSleepStatistics() ins Log schreiben, um zu sehen,
+// ob Score/Umdrehungen/Prozent/Apnoe vom Sensor je gefuellt werden.
+void logRawSleepStats(const char* tag) {
+  sSleepStatistics s = hu.getSleepStatistics();
+  char buf[140];
+  snprintf(buf, sizeof(buf),
+           "[STATS-RAW] %s score=%u turns=%u apnea=%u deep%%=%u light%%=%u",
+           tag, (unsigned)s.sleepQualityScore, (unsigned)s.turnOverCount,
+           (unsigned)s.apneaEvents, (unsigned)s.deepSleepPercentage,
+           (unsigned)s.shallowSleepPercentage);
+  logMsg(String(buf));
 }
 
 // Loggt den Grund des letzten Resets/Neustarts. Wird ganz am Anfang von
@@ -376,6 +393,7 @@ void publishNightStats() {
   payload += "\"lightSleepDurationSec\":" + String(nightStats.lightSleepDurationSec) + ",";
   payload += "\"lightSleepPercentage\":"  + String(nightStats.lightSleepPercentage)  + ",";
   payload += "\"deepSleepPercentage\":"   + String(nightStats.deepSleepPercentage)   + ",";
+  payload += "\"wakePercentage\":"        + String(nightStats.wakePercentage)        + ",";
   payload += "\"sleepScore\":"            + String(nightStats.sleepScore)            + ",";
   payload += "\"avgRespiration\":"        + String(nightStats.avgRespiration)        + ",";
   payload += "\"avgHeartRate\":"          + String(nightStats.avgHeartRate)          + ",";
@@ -395,9 +413,9 @@ void publishNightStats() {
 //   OUT_OF_BED  --inBed==1-->  IN_BED           (neue Session startet)
 //   IN_BED      --inBed==0-->  GRACE_EXIT        (Session pausiert, Toleranzfenster startet)
 //   GRACE_EXIT  --inBed==1-->  IN_BED            (Session läuft weiter, kein Abbruch)
-//   GRACE_EXIT  --Timeout(5min)-->  OUT_OF_BED   (Session wird abgeschlossen & ausgewertet)
+//   GRACE_EXIT  --Timeout(10min)-->  OUT_OF_BED  (Session wird abgeschlossen & ausgewertet)
 //
-// Dadurch werden kurze Aufstehphasen (<5 Min, z.B. Toilette) nicht mehr als
+// Dadurch werden kurze Aufstehphasen (<10 Min, z.B. Toilette) nicht mehr als
 // Sessionende fehlinterpretiert.
 //
 // MANUELLE ÜBERSTEUERUNG: Solange manualControlActive true ist (per /start
@@ -418,6 +436,7 @@ void runSessionStateMachine() {
       if (inBedNow) {
         sessionStartMs = millis();
         currentSessionStartTimeStr = nowTimeStr();
+        resetVitalAccumulators();   // Mittelwerte pro Session neu beginnen
         sessionState = IN_BED;
         logMsg("[SESSION] Bett betreten - neue Session gestartet");
       }
@@ -426,8 +445,10 @@ void runSessionStateMachine() {
     case IN_BED:
       if (!inBedNow) {
         graceStartMs = millis();
+        graceStartTimeStr = nowTimeStr();
         sessionState = GRACE_EXIT;
-        logMsg("[SESSION] Bett verlassen - Toleranzfenster (5 Min) gestartet");
+        logMsg("[SESSION] Bett verlassen - Toleranzfenster (10 Min) gestartet");
+        logRawSleepStats("bett-verlassen");
       }
       break;
 
@@ -445,7 +466,14 @@ void runSessionStateMachine() {
 }
 
 void finalizeSession() {
-  uint32_t sessionDurationMs = millis() - sessionStartMs;
+  // Echtes Sessionende: Bei automatischem Ende laeuft das Toleranzfenster noch
+  // mit - als Ende zaehlt der Moment, in dem das Bett verlassen wurde, nicht
+  // der Ablauf des Fensters. Bei manuellem Stop zaehlt der Zeitpunkt des Klicks.
+  bool endedViaGrace = (sessionState == GRACE_EXIT && !manualControlActive);
+  unsigned long sessionEndMs = endedViaGrace ? graceStartMs : millis();
+  String sessionEndTimeStr   = endedViaGrace ? graceStartTimeStr : nowTimeStr();
+
+  uint32_t sessionDurationMs = sessionEndMs - sessionStartMs;
   uint32_t sessionDurationSec = sessionDurationMs / 1000;
 
   // Bei manuell gestoppten Sessions greift die Mindestdauer nicht - wenn der
@@ -453,8 +481,11 @@ void finalizeSession() {
   // Session kürzer als MIN_DURATION_FOR_SESSION war.
   if (!manualControlActive && sessionDurationSec < (MIN_DURATION_FOR_SESSION / 1000)) {
     logMsg("[SESSION] Zu kurz (" + secToHms(sessionDurationSec) + "), wird verworfen");
+    resetVitalAccumulators();
     return;
   }
+
+  logRawSleepStats("session-ende");
 
   // Laut Spec: eWakeDuration / eDeepSleepDuration (smSleepData) statt
   // sSleepStatistics.sleepTime (kumulativer Zähler) nutzen. Der Sensor
@@ -479,17 +510,27 @@ void finalizeSession() {
   sSleepComposite comp = hu.getSleepComposite();
 
   nightStats.sessionStartMs      = sessionStartMs;
-  nightStats.sessionEndMs        = millis();
+  nightStats.sessionEndMs        = sessionEndMs;
   nightStats.sessionStartTimeStr = currentSessionStartTimeStr;
-  nightStats.sessionEndTimeStr   = nowTimeStr();
+  nightStats.sessionEndTimeStr   = sessionEndTimeStr;
   nightStats.sessionDurationSec  = sessionDurationSec;
   nightStats.wakeDurationSec     = wakeDurationMin * 60UL;
   nightStats.deepSleepDurationSec= deepSleepDurationMin * 60UL;
   nightStats.lightSleepDurationSec = (sessionDurationSec > nightStats.wakeDurationSec + nightStats.deepSleepDurationSec)
                                         ? (sessionDurationSec - nightStats.wakeDurationSec - nightStats.deepSleepDurationSec)
                                         : 0;
-  nightStats.lightSleepPercentage= stats.shallowSleepPercentage;
-  nightStats.deepSleepPercentage = stats.deepSleepPercentage;
+  // Prozente aus den eigenen Dauern berechnen (die Sensor-Prozente aus
+  // getSleepStatistics() waren 0). Leichtschlaf ist der Rest -> Summe = 100 %.
+  {
+    uint32_t total = sessionDurationSec ? sessionDurationSec : 1;
+    uint32_t deepP = (nightStats.deepSleepDurationSec * 100UL + total / 2) / total;
+    uint32_t wakeP = (nightStats.wakeDurationSec      * 100UL + total / 2) / total;
+    if (deepP > 100) deepP = 100;
+    if (wakeP > 100 - deepP) wakeP = 100 - deepP;
+    nightStats.deepSleepPercentage  = (uint8_t)deepP;
+    nightStats.wakePercentage       = (uint8_t)wakeP;
+    nightStats.lightSleepPercentage = (uint8_t)(100 - deepP - wakeP);
+  }
   nightStats.sleepScore          = stats.sleepQualityScore;
   // nightStats.avgRespiration      = stats.averageRespiration;
   // nightStats.avgHeartRate        = stats.averageHeartbeat;
@@ -505,6 +546,7 @@ void finalizeSession() {
   logMsg("[SESSION] Abgeschlossen (" + nightStats.sessionStartTimeStr + " - " + nightStats.sessionEndTimeStr +
          ", " + secToHms(sessionDurationSec) + "), Score " + String(nightStats.sleepScore));
   publishNightStats();
+  resetVitalAccumulators();   // Mittelwerte fuer die naechste Session zuruecksetzen
 }
 
 // ==================== MANUELLE ÜBERSTEUERUNG (Abschnitt 4) ====================
@@ -520,6 +562,7 @@ void handleStartSession() {
   if (sessionState == OUT_OF_BED) {
     sessionStartMs = millis();
     currentSessionStartTimeStr = nowTimeStr();
+    resetVitalAccumulators();
     sessionState = IN_BED;
     logMsg("[SESSION] Manueller Start (" + currentSessionStartTimeStr + ")");
   } else {
@@ -614,6 +657,7 @@ void setup() {
   startNetwork();
 
   mqttClient.setServer(MQTT_BROKER, MQTT_PORT);
+  mqttClient.setBufferSize(768);   // Stats-Payload (~480 Byte) ueberschreitet den Standard von 256 Byte
 
   server.on("/",      handleRoot);
   server.on("/sleep",  handleSleep);
@@ -639,6 +683,13 @@ void loop() {
   if (millis() - lastHeapLog > HEAP_LOG_INTERVAL_MS) {
     lastHeapLog = millis();
     logMsg("[HEAP] frei=" + String(ESP.getFreeHeap()) + " min=" + String(ESP.getMinFreeHeap()));
+  }
+
+  // Diagnose: waehrend einer laufenden Session alle 30 Min. die Rohwerte der
+  // Sensor-Statistik loggen (Score/Umdrehungen/Apnoe).
+  if (sensorReady && sessionState != OUT_OF_BED && millis() - lastStatsLog > STATS_LOG_INTERVAL_MS) {
+    lastStatsLog = millis();
+    logRawSleepStats("zwischenstand");
   }
 
   if (!apMode) {
@@ -803,7 +854,7 @@ void handleSleep() {
     html += "<div class='card'><div class='label'>Gesamtdauer</div><div style='font-size:1.4rem'>" + secToHms(nightStats.sessionDurationSec) + "</div></div>";
     html += "<div class='card'><div class='label'>Tiefschlaf</div><div style='font-size:1.4rem'>" + secToHms(nightStats.deepSleepDurationSec) + " (" + String(nightStats.deepSleepPercentage) + "%)</div></div>";
     html += "<div class='card'><div class='label'>Leichtschlaf</div><div style='font-size:1.4rem'>" + secToHms(nightStats.lightSleepDurationSec) + " (" + String(nightStats.lightSleepPercentage) + "%)</div></div>";
-    html += "<div class='card'><div class='label'>Wachphasen</div><div style='font-size:1.4rem'>" + secToHms(nightStats.wakeDurationSec) + "</div></div>";
+    html += "<div class='card'><div class='label'>Wachphasen</div><div style='font-size:1.4rem'>" + secToHms(nightStats.wakeDurationSec) + " (" + String(nightStats.wakePercentage) + "%)</div></div>";
     html += "<div class='card'><div class='label'>Schlaf-Score</div><div style='font-size:1.4rem'>" + String(nightStats.sleepScore) + " / 100</div></div>";
     html += "<div class='card'><div class='label'>Ø Herzfrequenz</div><div style='font-size:1.4rem'>" + String(nightStats.avgHeartRate) + " bpm</div></div>";
     html += "<div class='card'><div class='label'>Ø Atemfrequenz</div><div style='font-size:1.4rem'>" + String(nightStats.avgRespiration) + " /min</div></div>";
@@ -815,7 +866,7 @@ void handleSleep() {
     html += "<div class='bar'>";
     html += "<div class='seg-deep' style='width:" + String(nightStats.deepSleepPercentage) + "%'></div>";
     html += "<div class='seg-light' style='width:" + String(nightStats.lightSleepPercentage) + "%'></div>";
-    html += "<div class='seg-awake' style='width:" + String(100 - nightStats.deepSleepPercentage - nightStats.lightSleepPercentage) + "%'></div>";
+    html += "<div class='seg-awake' style='width:" + String(nightStats.wakePercentage) + "%'></div>";
     html += "</div></div>";
     html += "</div>";
   }
