@@ -1,0 +1,94 @@
+Ich lese zuerst die vier Log-PDFs und den aktuellen Sketch und suche darin nach dem Reset-Grund und dem Zeitpunkt der Neustarts.
+
+Die PDFs enthalten teils Bilder (12-04, Seiten 2–4). Ich schaue sie mir an und werte die Logs numerisch aus.
+
+Die Grafana-Bilder zeigen zwei verschiedene Ausfallmuster. Ich prüfe jetzt noch den Heap-Verlauf numerisch und lade die DFRobot-Library, um zu sehen, ob dort ein Hänger oder Absturz möglich ist.
+
+Der Heap sinkt gleichmässig um etwa 0,9 KB/h. Das passt zum Füllen des Log-Ringpuffers und ist kein Absturzgrund. Jetzt lese ich die Library-Funktionen für das UART-Handshake.
+
+Der neueste Library-Commit heisst «Fix for Reset Issue During Long-Term Operation». Das passt genau zu deinem Problem. Ich schaue nach, was er geändert hat.
+
+Der Upstream-Fix schützt nur teilweise. Ich prüfe noch die Puffergrössen bei `getSleepStatistics` und `getSleepComposite`, damit ich einen sicheren Patch vorschlagen kann.
+
+Eine Stelle prüfe ich noch: ob der getaggte Release-Stand (V1.0) die Absicherung nicht hat. Parallel lese ich die Projekt-Notizen, um den Befund dort festzuhalten.
+
+Ich habe einen Hauptverdacht, aber noch keinen Beweis. Die vier Logs zeigen, dass das Gerät per Software-Absturz neu startet. Sie zeigen nicht, wo im Code das passiert.
+
+## Was die Logs sicher sagen
+
+- **Reset-Grund:** In allen vier Logs steht «Exception/Panic (Code 4)». Das ist ein Software-Absturz (Exception oder `abort()`). Es ist kein Brownout und kein Stromausfall, das Netzteil ist also nicht die Ursache.
+- **Heap:** Es waren immer mindestens 278 KB frei. Der freie Speicher sinkt gleichmässig um etwa 0,9 KB pro Stunde. Das passt zum Füllen des Log-Ringpuffers (rund 14 Zeilen pro Stunde) und nicht zu einem Leck. Speichermangel ist es nicht.
+- **Zeitpunkte:** Die Neustarts lagen bei 03:07 (1.11.), 01:18 (4.12.), 07:18 (12.12.) und 17:07 (18.12.). Es gibt kein festes Muster. In der Nacht vom 18. auf den 19.12. lief das Gerät 17 Stunden ohne Neustart durch. Bei 17:07 kann ich nicht ausschliessen, dass das ein manuelles Flashen war.
+- **Dashboard 4.12.:** Die beiden Lücken sehen unterschiedlich aus.
+  - 23:44–00:40: Die Linie ist flach, es kamen also keine Daten an.
+  - 01:20–02:24: Es kamen Nullwerte an. Das Gerät lief da schon wieder (Boot 01:18), der Sensor lieferte aber nichts.
+  - Was die erste Lücke ausgelöst hat, kann ich nicht sagen. Das RAM-Log mit dem ersten Neustart ist beim zweiten verloren gegangen.
+
+## Hauptverdacht: die DFRobot-Library
+
+In `getData()` liest die Library die Antwortlänge aus dem Datenstrom und schreibt ohne Prüfung so viele Bytes in den Puffer des Aufrufers. Dieser Puffer ist nur 15 bis 22 Byte gross und liegt auf dem Stack. Bei einem verschobenen oder abgeschnittenen Frame wird die Länge riesig, und die Schleife schreibt bis zum 5-Sekunden-Timeout etwa 100 Byte hinter den Puffer. Das ergibt genau so einen Panic, zufällig und unabhängig von der Tageszeit.
+
+- **Hersteller-Fix:** Am 24.10.2025 gab es auf GitHub den Commit «Fix for Reset Issue During Long-Term Operation». Er entschärft diese Stelle.
+- **Release-Stand:** Die Releases V1.0 und V1.0.1 sind älter und enthalten den Fix nicht. Hast du die Library über den Bibliotheksverwalter installiert, hast du vermutlich den Stand ohne Fix.
+- **Grenze des Fix:** Er fängt nur zwei Sonderfälle ab. Eine Längenprüfung gegen die Puffergrösse fehlt auch dort.
+
+## So finden wir es zuverlässig
+
+1. **Library prüfen:** Öffne `DFRobot_HumanDetection.cpp` und suche `case CMD_LEN_H:`. Steht direkt darunter `retData[4] = data;` ohne `if(data == retData[3])`, fehlt der Fix. Dann die aktuelle Version als ZIP von GitHub einspielen.
+2. **Absturz mitschneiden:** Hänge den ESP per USB an den Raspberry Pi und schreibe die serielle Ausgabe in eine Datei. Bei einem Panic kommt dort die «Guru Meditation»-Meldung mit Backtrace. Mit dem Exception Decoder sieht man, ob die Funktion `getData` betroffen ist. Das wäre der Beweis.
+3. **Log auf dem Pi mitschreiben:** Der Sketch sendet das Log schon an `home/radar/log`. Mit `mosquitto_sub -t home/radar/log | ts >> radar-log.txt` bleibt es über Neustarts erhalten, und der Neustart-Zeitpunkt ist dann eindeutig.
+4. **Merker im Sketch:** Ich kann den Sketch so erweitern, dass er vor jedem Sensoraufruf eine Marke in den RTC-RAM schreibt, den beim Panic erhalten bleibt. Nach dem Neustart wird dann gemeldet, in welchem Aufruf es passiert ist. Dazu kann ich die Stack-Reserve des Loops ins Heap-Log schreiben, um einen Stacküberlauf auszuschliessen.
+
+## Nebenbefund zu Score und Umdrehungen
+
+Am 1.11. lieferte der Sensor beim Session-Ende Werte (Score 80, 16 Umdrehungen, 57 Apnoe). Am 12.12. und 19.12. blieben sie 0, und die 203 Apnoe-Ereignisse standen die ganze Nacht unverändert. Auch das spricht dafür, dass die Library-Antworten teils nicht sauber ankommen.
+
+Soll ich daraus einen Sketch `radar_testAP6.ino` mit den Merkern (Punkt 4) bauen und die Library an der Längenprüfung absichern? Kompilieren kann ich hier nicht, du müsstest es in der IDE prüfen.
+
+Sources: [DFRobot_HumanDetection auf GitHub](https://github.com/DFRobot/DFRobot_HumanDetection)
+
+
+
+
+
+
+
+
+
+
+
+
+
+Zuerst kopiere ich den aktuellen Sketch und baue die Merker, die Fehlerprotokolle und das Stack-Monitoring ein.
+
+`radar_testAP6.ino` ist fertig. Kompiliert habe ich ihn nicht (hier fehlen die Libraries), geprüft ist nur die Klammerbilanz. Bitte einmal in der IDE kompilieren.
+
+Du hast recht, es ist Chronograf und nicht Grafana. Die Interpretation der beiden Lücken im Bild bleibt gleich: Lücke 1 war flach, also ohne Daten, in Lücke 2 kamen Nullwerte an.
+
+Dass der Fix schon in deiner Library ist, schwächt meinen Verdacht ab. Eine Längenprüfung gegen die Puffergrösse fehlt trotzdem. Welche Ursache es ist, entscheiden jetzt die Merker im neuen Sketch.
+
+**Was neu im Sketch ist**
+- **Merker:** Vor jedem Sensoraufruf (`hu.…`), vor MQTT, WLAN, Webserver und Session-Abschluss wird die aktuelle «Stufe» im RTC-RAM gespeichert. Das überlebt einen Panic-Neustart, aber keinen Stromausfall.
+- **Boot-Report:** Nach jedem Neustart steht im Log eine Zeile `[BOOT-REPORT]`. Sie nennt den Reset-Grund, die letzte Stufe vor dem Absturz, die Laufzeit, den freien Heap und die kleinste Stack-Reserve. Die Zeile geht auch per MQTT an den Pi, sobald die Verbindung steht.
+- **Heap-Zeile:** Sie enthält jetzt zusätzlich `stackMin`, `zyklen` und `rssi`.
+- **Neue Log-Einträge:** Fehlversuche bei der Sensor-Init, WLAN-Reconnects, der Wechsel in den AP-Modus und MQTT-Connect-Fehler werden jetzt protokolliert. Damit lässt sich die flache Lücke vom 4.12. klären (kein Sensor, kein WLAN oder kein MQTT).
+
+**Auswertung**
+- Endet der `[BOOT-REPORT]` mit einer `hu.…`-Stufe, ist der Sensoraufruf der Täter.
+- Bei `webserver`, `mqtt` oder `wifi-reconnect` liegt es dort.
+- Ein kleiner `stackMin` (unter etwa 1000 Byte) spricht für einen Stacküberlauf.
+
+**Punkt 3, Log auf dem Pi mitschreiben**
+Das `ts`-Programm fehlt auf dem Pi. Den Zeitstempel kann `mosquitto_sub` selbst setzen:
+
+```bash
+nohup mosquitto_sub -t home/radar/log -F '%I %p' >> ~/radar-log.txt 2>&1 &
+```
+
+- **Wirkung:** Das Log läuft im Hintergrund weiter, auch nach dem Schliessen von SSH. Es bleibt auf dem Pi erhalten, wenn der ESP neu startet. Neustarts siehst du als `[BOOT]`-Zeile.
+- **Alternative:** Falls dein `mosquitto_sub` `-F` nicht kennt, installiere `moreutils` mit `sudo apt install moreutils`. Dann geht dein ursprünglicher Befehl mit `ts`.
+- **Nach einem Pi-Neustart:** Der Befehl muss neu gestartet werden. Dafür kann ich dir einen systemd-Dienst schreiben.
+
+Zum Auswerten schickst du mir nach der nächsten Nacht mit Neustart die Zeilen `[BOOT-REPORT]` und die Zeilen davor aus `radar-log.txt`.
+
+
